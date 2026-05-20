@@ -124,6 +124,8 @@ class DeviceAttributes(StrEnum):
     water_pump_running = "water_pump_running"
     # group 7: real time compressor power
     compressor_power = "compressor_power"
+    # EcoMaster / iECO AI energy saving
+    ieco_switch = "ieco_switch"
 
 
 BB_FRESH_AIR_DEFAULT_SPEED = 60
@@ -300,6 +302,7 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.target_indoor_fan_speed: None,
                 DeviceAttributes.water_pump_running: None,
                 DeviceAttributes.compressor_power: None,
+                DeviceAttributes.ieco_switch: False,
             },
         )
         self._model_key = (str(self.model), int(self.subtype))
@@ -820,6 +823,7 @@ class MideaACDevice(MideaDevice):
                 DeviceAttributes.out_silent,
                 DeviceAttributes.sound,
                 DeviceAttributes.self_clean,
+                DeviceAttributes.ieco_switch,
             ]:
                 message = self.make_newprotocol_message_set(attr=attr, value=value)
             elif attr == DeviceAttributes.power_saving and self._used_subprotocol:

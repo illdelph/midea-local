@@ -85,9 +85,16 @@ BB_FRESH_AIR_INTAKE_CONTROL_SPEED_INDEX = 55
 BB_FRESH_AIR_EXHAUST_CONTROL_SPEED_INDEX = 56
 BB_FRESH_AIR_SPEED_FLAG = 0x80
 
-# AC subtype 8 (e.g. model 22013279) reports temperatures in this
-# new-protocol tag instead of the standard C0 frame.
-SUBTYPE8_TEMPERATURE_TAG = 0x7E
+# New-protocol tag 0x7E is a 50-byte echo of the AC's full status, pushed after a
+# user action (app or remote) rather than in response to a poll. Unrelated fields
+# share this one frame and different subtypes populate different parts of it, so
+# each consumer below decodes only its own bytes and gates itself accordingly.
+# Decoded in lua/T_0000_AC_00000Q17_2024013001.lua from line 2257; the ieco bit
+# is at line 2415 and the indoor temperature at lines 2417-2418.
+AC_STATUS_ECHO_TAG = 0x7E
+
+# AC subtype 8 (e.g. model 22013279) reports temperatures in the 0x7E status echo
+# instead of the standard C0 frame.
 SUBTYPE8_TEMPERATURE_MIN_LENGTH = 40
 SUBTYPE8_SETPOINT_OFFSET = 11.5
 SUBTYPE8_SETPOINT_MASK = 0x3F
@@ -97,6 +104,16 @@ SUBTYPE8_MAX_VALID_TEMPERATURE = 40
 SUBTYPE8_LEGACY_SETPOINT_BYTE = 3
 SUBTYPE8_INDOOR_TEMPERATURE_BYTE = 39
 SUBTYPE8_INDOOR_TEMPERATURE_DECIMAL_BYTE = 40
+
+# EcoMaster / iECO ("ieco" in the protocol) is Midea's AI energy-saving feature,
+# marketed as EcoMaster in Western markets and iECO in Asia/Australia.
+# The on/off flag is reported in the 0x7E status echo above and is read from and
+# written to via tag 0x00E3.
+IECO_SWITCH_BYTE = 41
+# Only bit 0x10 of byte 41 belongs to ieco. The low nibble of that same byte
+# carries the indoor temperature's fractional digit, so keep this mask narrow.
+IECO_SWITCH_MASK = 0x10
+IECO_COMMAND_READ_MIN_LEN = 2  # 0xE3 read payload: [ieco_number, ieco_switch]
 
 # B5 capability value semantics (reverse-engineered; see _parse_capabilities).
 # The raw byte of each capability is not a 0/1 flag; each has its own value set.
@@ -189,6 +206,9 @@ class NewProtocolTags(IntEnum):
     high_temp_remove_odor_alone = 0x005E
     ozone = 0x005F
     soft_warm = 0x0063
+    # ieco read state / set command. The ieco on/off flag is also echoed in the
+    # 0x7E status frame (AC_STATUS_ECHO_TAG), which is push-only and never queried.
+    ieco_command = 0x00E3
     fresh_air_parm = 0x0250
     rewarming_dry = 0x0068
     arom = 0x0069
@@ -472,6 +492,7 @@ class MessageNewProtocolQuery(MessageACBase):
             NewProtocolTags.buzzer_all,
             NewProtocolQuery.error_code_query,
             NewProtocolTags.b5_self_clean_active,
+            NewProtocolTags.ieco_command,
         ]
 
         _body = bytearray([len(query_params)])
@@ -818,6 +839,7 @@ class MessageNewProtocolSet(MessageACBase):
         self.out_silent: bool | None = None
         self.sound: bool | None = None
         self.self_clean: bool | None = None
+        self.ieco_switch: bool | None = None
 
     @property
     def _body(self) -> bytearray:
@@ -938,6 +960,35 @@ class MessageNewProtocolSet(MessageACBase):
                 NewProtocolMessageBody.pack(
                     param=NewProtocolTags.rate_select,
                     value=bytearray([int(self.rate_select)]),
+                ),
+            )
+        if self.ieco_switch is not None:
+            pack_count += 1
+            payload.extend(
+                NewProtocolMessageBody.pack(
+                    param=NewProtocolTags.ieco_command,
+                    # 13-byte ieco set payload. Field order follows the Lua at
+                    # lua/T_0000_AC_00000Q17_2024013001.lua lines 3881-3893.
+                    # Only ieco_switch is meaningful here; the AI decision
+                    # fields are outputs the unit reports back via 0xE0.
+                    # ieco_number must be 1 -- a 0 is parsed but not applied.
+                    value=bytearray(
+                        [
+                            0x00,  # ieco_frame
+                            0x01,  # ieco_number
+                            0x01 if self.ieco_switch else 0x00,  # ieco_switch
+                            0x00,  # ieco_target_rate low
+                            0x00,  # ieco_target_rate high
+                            0x00,  # ieco_indoor_wind_speed_level
+                            0x00,  # ieco_indoor_wind_speed low
+                            0x00,  # ieco_indoor_wind_speed high
+                            0x00,  # ieco_outdoor_wind_speed_level
+                            0x00,  # ieco_outdoor_wind_speed low
+                            0x00,  # ieco_outdoor_wind_speed high
+                            0x00,  # ieco_expansion_valve low
+                            0x00,  # ieco_expansion_valve high
+                        ],
+                    ),
                 ),
             )
         payload[0] = pack_count
@@ -1096,10 +1147,32 @@ class XBXMessageBody(NewProtocolMessageBody):
             )
         if (
             subtype8_temperature
-            and SUBTYPE8_TEMPERATURE_TAG in params
-            and self._parse_subtype8_temperatures(params[SUBTYPE8_TEMPERATURE_TAG])
+            and AC_STATUS_ECHO_TAG in params
+            and self._parse_subtype8_temperatures(params[AC_STATUS_ECHO_TAG])
         ):
             self.has_subtype8_temperature = True
+        self._parse_ieco_switch(params)
+
+    def _parse_ieco_switch(self, params: dict[int, bytearray]) -> None:
+        """Decode the EcoMaster / iECO on-off flag from its two read paths.
+
+        The flag rides in the same 0x7E frame the subtype-8 temperature parse
+        reads, but in a different byte, so the two decode independently. This
+        one needs no subtype gate: it is a single documented bit rather than an
+        offset-based value, so a device that leaves it clear simply reports ieco
+        off instead of producing a bogus reading.
+        """
+        if AC_STATUS_ECHO_TAG in params:
+            data = params[AC_STATUS_ECHO_TAG]
+            if len(data) > IECO_SWITCH_BYTE:
+                self.ieco_switch = (data[IECO_SWITCH_BYTE] & IECO_SWITCH_MASK) > 0
+        # Tag 0xE3 is the direct ieco state read: [ieco_number, ieco_switch].
+        # Checked after the 0x7E echo so it wins if a frame carries both.
+        # See lua/T_0000_AC_00000Q17_2024013001.lua lines 2120-2121.
+        if NewProtocolTags.ieco_command in params:
+            data = params[NewProtocolTags.ieco_command]
+            if len(data) >= IECO_COMMAND_READ_MIN_LEN:
+                self.ieco_switch = data[1] > 0
 
     def _parse_subtype8_temperatures(self, data: bytearray) -> bool:
         """Decode setpoint/indoor temperature for AC subtype 8 (model 22013279).
