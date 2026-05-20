@@ -38,6 +38,9 @@ XBB_SN8_BYTE_FLAG = 0x31
 XC1_SUBBODY_TYPE_44 = 0x44
 XC1_SUBBODY_TYPE_40 = 0x40
 XC1_SUBBODY_TYPE_45 = 0x45
+IECO_SWITCH_BYTE = 41  # offset of the ieco_switch bit in the 0x7E status echo
+IECO_SWITCH_MASK = 0x10  # bit mask within byte 41
+IECO_COMMAND_READ_MIN_LEN = 2  # 0xE3 read payload: [ieco_number, ieco_switch]
 
 
 class PowerFormats(IntEnum):
@@ -111,6 +114,8 @@ class NewProtocolTags(IntEnum):
     high_temp_remove_odor_alone = 0x005E
     ozone = 0x005F
     soft_warm = 0x0063
+    ieco_switch = 0x007E  # 50-byte AC status echo (read only)
+    ieco_command = 0x00E3  # 13-byte ieco set command + 2-byte read state
     fresh_air_parm = 0x0250
     rewarming_dry = 0x0068
     arom = 0x0069
@@ -391,6 +396,7 @@ class MessageNewProtocolQuery(MessageACBase):
             NewProtocolTags.fresh_air_2,
             NewProtocolTags.wind_lr_angle,
             NewProtocolTags.wind_ud_angle,
+            NewProtocolTags.ieco_command,
         ]
 
         _body = bytearray([len(query_params)])
@@ -654,6 +660,7 @@ class MessageNewProtocolSet(MessageACBase):
         self.fresh_air_2: bytes | None = None
         self.wind_lr_angle: bytes | None = None
         self.wind_ud_angle: bytes | None = None
+        self.ieco_switch: bool | None = None
 
     @property
     def _body(self) -> bytearray:
@@ -740,6 +747,26 @@ class MessageNewProtocolSet(MessageACBase):
                 NewProtocolMessageBody.pack(
                     param=NewProtocolTags.wind_ud_angle,
                     value=bytearray([wind_ud_angle if wind_ud_angle else 0x00]),
+                ),
+            )
+        if self.ieco_switch is not None:
+            pack_count += 1
+            payload.extend(
+                NewProtocolMessageBody.pack(
+                    param=NewProtocolTags.ieco_command,
+                    value=bytearray(
+                        [
+                            0x00,
+                            0x01,
+                            0x01 if self.ieco_switch else 0x00,
+                            0x00, 0x00,
+                            0x00,
+                            0x00, 0x00,
+                            0x00,
+                            0x00, 0x00,
+                            0x00, 0x00,
+                        ],
+                    ),
                 ),
             )
         payload[0] = pack_count
@@ -876,6 +903,17 @@ class XBXMessageBody(NewProtocolMessageBody):
             self.wind_lr_angle = params[NewProtocolTags.wind_lr_angle][0]
         if NewProtocolTags.wind_ud_angle in params:
             self.wind_ud_angle = params[NewProtocolTags.wind_ud_angle][0]
+        if NewProtocolTags.ieco_switch in params:
+            # 0x7E is a 50-byte AC status echo. Bit 0x10 of byte 41 carries
+            # the EcoMaster (ieco_switch) on/off state. Lua line 2414 confirms.
+            data = params[NewProtocolTags.ieco_switch]
+            if len(data) > IECO_SWITCH_BYTE:
+                self.ieco_switch = (data[IECO_SWITCH_BYTE] & IECO_SWITCH_MASK) > 0
+        if NewProtocolTags.ieco_command in params:
+            # 0xE3 read-side carries [ieco_number, ieco_switch]. Lua line 2118.
+            data = params[NewProtocolTags.ieco_command]
+            if len(data) >= IECO_COMMAND_READ_MIN_LEN:
+                self.ieco_switch = data[1] > 0
 
 
 class XB5MessageBody(NewProtocolMessageBody):

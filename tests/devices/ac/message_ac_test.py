@@ -9,12 +9,14 @@ from midealocal.devices.ac.message import (
     MessageCapabilitiesQuery,
     MessageGeneralSet,
     MessageNewProtocolQuery,
+    MessageNewProtocolSet,
     MessagePowerQuery,
     MessageQuery,
     MessageSubProtocol,
     MessageSubProtocolSet,
     MessageToggleDisplay,
     NewProtocolTags,
+    XBXMessageBody,
 )
 from midealocal.message import ListTypes, MessageType
 
@@ -186,7 +188,7 @@ class TestMessageNewProtocolQuery:
         expected_body = bytearray(
             [
                 0xB1,
-                0x08,
+                0x09,
                 NewProtocolTags.indirect_wind & 0xFF,
                 NewProtocolTags.indirect_wind >> 8,
                 NewProtocolTags.breezeless & 0xFF,
@@ -203,6 +205,8 @@ class TestMessageNewProtocolQuery:
                 NewProtocolTags.wind_lr_angle >> 8,
                 NewProtocolTags.wind_ud_angle & 0xFF,
                 NewProtocolTags.wind_ud_angle >> 8,
+                NewProtocolTags.ieco_command & 0xFF,
+                NewProtocolTags.ieco_command >> 8,
             ],
         )
         assert msg.body[:-2] == expected_body
@@ -831,3 +835,102 @@ class TestMessageACResponse:
         body[5] = 0x13
         response = MessageACResponse(self.header + body)
         assert not hasattr(response, "power")
+
+
+# 11 verified 0x7E status echoes captured with the user manually toggling
+# EcoMaster on/off (see notes/issue-423-ecomaster.md). Each is the 50-byte
+# value buffer of the 0x007E (ieco_switch) param.
+ECOMASTER_FIXTURES_OFF = [
+    "ef1940667f7f0000000000000000000000000000000000200000000000000000660000000000000063090000000000000064",
+    "031940667f7f0000000000000000000000000000000000200000000000000000660000000000000064020000000000000064",
+    "071940667f7f0000000000000000000000000000000000200000000000000000660000000000000064020000000000000064",
+]
+ECOMASTER_FIXTURES_ON = [
+    "ee1940667f7f0000000000000000000000000000000000200000000000000000660000000000000063198000000000000064",
+    "041940667f7f0000000000000000000000000000000000200000000000000000660000000000000064128000000000000064",
+    "051940667f7f0000000000000000000000000000000000200000000000000000660000000000000064128000000000000064",
+    "061940667f7f0000000000000000000000000000000000200000000000000000660000000000000064128000000000000064",
+    "081940667f7f0000000000000000000000000000000000200000000000000000660000000000000064128000000000000064",
+    "091940667f7f0000000000000000000000000000000000200000000000000000660000000000000064128000000000000064",
+    "0b1940667f7f0000000000000000000000000000000000200000000000000000660000000000000064128000000000000064",
+    "0c1940667f7f0000000000000000000000000000000000200000000000000000660000000000000064128000000000000064",
+]
+
+
+def _wrap_b5_param(param_lo: int, param_hi: int, value: bytes) -> bytearray:
+    """Wrap a value buffer in a single-property b5 (notify2) message body."""
+    return bytearray([0xB5, 1, param_lo, param_hi, len(value)]) + bytearray(value)
+
+
+class TestIecoSwitchParse:
+    """Parse EcoMaster (ieco_switch) from the 0x7E and 0xE3 read paths."""
+
+    @pytest.mark.parametrize("fixture", ECOMASTER_FIXTURES_OFF)
+    def test_0x7e_off_fixtures(self, fixture: str) -> None:
+        """Parse OFF state from real 0x7E captures (byte 41 bit 0x10 clear)."""
+        body = _wrap_b5_param(0x7E, 0x00, bytes.fromhex(fixture))
+        parsed = XBXMessageBody(body, ListTypes.B5)
+        assert parsed.ieco_switch is False
+
+    @pytest.mark.parametrize("fixture", ECOMASTER_FIXTURES_ON)
+    def test_0x7e_on_fixtures(self, fixture: str) -> None:
+        """Parse ON state from real 0x7E captures (byte 41 bit 0x10 set)."""
+        body = _wrap_b5_param(0x7E, 0x00, bytes.fromhex(fixture))
+        parsed = XBXMessageBody(body, ListTypes.B5)
+        assert parsed.ieco_switch is True
+
+    def test_0xe3_off(self) -> None:
+        """Parse OFF state from a 0xE3 read payload [ieco_number, ieco_switch]."""
+        body = _wrap_b5_param(0xE3, 0x00, bytes.fromhex("0000"))
+        parsed = XBXMessageBody(body, ListTypes.B5)
+        assert parsed.ieco_switch is False
+
+    def test_0xe3_on(self) -> None:
+        """Parse ON state from a 0xE3 read payload [ieco_number, ieco_switch]."""
+        body = _wrap_b5_param(0xE3, 0x00, bytes.fromhex("0001"))
+        parsed = XBXMessageBody(body, ListTypes.B5)
+        assert parsed.ieco_switch is True
+
+
+class TestIecoSwitchSet:
+    """Encode EcoMaster set as the 13-byte 0xE3 payload."""
+
+    @staticmethod
+    def _ieco_payload(msg: MessageNewProtocolSet) -> bytes:
+        # Strip B0 header + pack count + prompt_tone (4 bytes: 1a000100 / 1a000101)
+        # and find the 0xE3 param header.
+        body = bytes(msg._body)
+        idx = body.find(bytes.fromhex("e3000d"))
+        assert idx >= 0, f"no 0xE3 header in {body.hex()}"
+        return body[idx + 3 : idx + 3 + 13]
+
+    def test_ieco_off_payload(self) -> None:
+        """Encode an OFF set: byte 2 = 0x00, byte 1 (ieco_number) = 0x01."""
+        msg = MessageNewProtocolSet(ProtocolVersion.V3)
+        msg.ieco_switch = False
+        payload = self._ieco_payload(msg)
+        assert len(payload) == 13
+        # byte 0: ieco_frame (0), byte 1: ieco_number (must be 1 per
+        # msmart-ng PropertyId.IECO.encode), byte 2: ieco_switch
+        assert payload[0] == 0x00
+        assert payload[1] == 0x01
+        assert payload[2] == 0x00
+        # AI output fields are zero
+        assert payload[3:] == b"\x00" * 10
+
+    def test_ieco_on_payload(self) -> None:
+        """Encode an ON set: byte 2 = 0x01, byte 1 (ieco_number) = 0x01."""
+        msg = MessageNewProtocolSet(ProtocolVersion.V3)
+        msg.ieco_switch = True
+        payload = self._ieco_payload(msg)
+        assert len(payload) == 13
+        assert payload[0] == 0x00
+        assert payload[1] == 0x01
+        assert payload[2] == 0x01
+
+    def test_ieco_not_sent_when_unset(self) -> None:
+        """Don't include the 0xE3 param when ieco_switch is left as None."""
+        msg = MessageNewProtocolSet(ProtocolVersion.V3)
+        # ieco_switch left as None — should not appear in body
+        body = bytes(msg._body)
+        assert bytes.fromhex("e3000d") not in body
